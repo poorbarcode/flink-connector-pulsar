@@ -22,15 +22,16 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.pulsar.sink.committer.PulsarTransactionAdmin.TransactionState;
 import org.apache.flink.connector.pulsar.sink.config.SinkConfiguration;
 
-import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.pulsar.client.admin.PulsarAdminException;
+import org.apache.pulsar.client.api.transaction.TxnID;
 import org.apache.pulsar.client.impl.auth.AuthenticationToken;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -38,18 +39,15 @@ import java.nio.charset.StandardCharsets;
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_ADMIN_URL;
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_AUTH_PARAMS;
 import static org.apache.flink.connector.pulsar.common.config.PulsarOptions.PULSAR_AUTH_PLUGIN_CLASS_NAME;
-import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_ABORTED;
-import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_CONSUMABLE;
-import static org.apache.pulsar.client.admin.internal.TopicsImpl.TXN_UNCOMMITTED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Exercises the broker version and authenticated ledger-entry requests against a local endpoint.
- */
+/** Exercises authenticated transaction buffer stats requests against a local endpoint. */
 class PulsarTransactionAdminTest {
 
     private static final String TOPIC = "persistent://tenant/ns/topic-partition-1";
+
+    private static final TxnID TXN_ID = new TxnID(123L, 456L);
 
     private HttpServer server;
     private PulsarTransactionAdmin admin;
@@ -79,86 +77,68 @@ class PulsarTransactionAdminTest {
     }
 
     @ParameterizedTest
-    @CsvSource({
-        "3.0.0,false",
-        "4.0.9,false",
-        "4.0.13,false",
-        "4.0.14-rc1,false",
-        "4.0.14,true",
-        "4.0.15,true",
-        "4.1.3,false",
-        "4.2.4,false",
-        "4.2.5-SNAPSHOT,false",
-        "4.2.5,true",
-        "4.2.10,true",
-        "4.0.14.1,true",
-        "4.2.5+build.1,true",
-        "5.0.0,true"
-    })
-    void detectsBrokerSupport(String version, boolean expected) throws Exception {
-        respondWithVersion(version);
-        assertThat(admin.supportsTransactionState()).isEqualTo(expected);
-    }
-
-    @Test
-    void rejectsUnrecognizedBrokerVersion() {
-        respondWithVersion("unknown");
-        assertThatThrownBy(admin::supportsTransactionState)
-                .isInstanceOf(PulsarAdminException.class)
-                .hasMessageContaining("unknown");
-    }
-
-    private void respondWithVersion(String version) {
-        server.createContext(
-                "/admin/v2/brokers/version",
-                exchange -> {
-                    try {
-                        byte[] body = version.getBytes(StandardCharsets.UTF_8);
-                        exchange.sendResponseHeaders(200, body.length);
-                        exchange.getResponseBody().write(body);
-                    } finally {
-                        exchange.close();
-                    }
-                });
-    }
-
-    @ParameterizedTest
-    @CsvSource({"false,true,UNCOMMITTED", "true,false,ABORTED", "false,false,COMMITTED"})
-    void usesOnlyBrokerHeaders(String aborted, String uncommitted, TransactionState expected)
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                "10 | {\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":10,\"startPosition\":\"10:3\"} | ONGOING",
+                "10 | {\"aborted\":true,\"tbState\":\"Ready\",\"firstLedgerId\":10} | ABORTED",
+                "10 | {\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":9} | COMMITTED",
+                "0 | {\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":0,\"startPosition\":null} | COMMITTED",
+                "10 | {\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":11} | EXPIRED_OR_TRUNCATED",
+                "10 | {\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":null} | EXPIRED_OR_TRUNCATED",
+                "10 | {\"aborted\":false,\"tbState\":\"Ready\"} | EXPIRED_OR_TRUNCATED",
+                "10 | {\"aborted\":false,\"tbState\":\"NoSnapshot\",\"firstLedgerId\":11} | EXPIRED_OR_TRUNCATED",
+                "10 | {\"aborted\":false,\"tbState\":\"NoSnapshot\",\"firstLedgerId\":10} | UNKNOWN",
+                "10 | {\"aborted\":false,\"tbState\":\"None\"} | BUFFER_INITIALIZING",
+                "10 | {\"aborted\":true,\"tbState\":\"Initializing\",\"firstLedgerId\":11} | BUFFER_INITIALIZING",
+                "10 | {\"aborted\":false,\"tbState\":\"FirstSnapshotting\"} | BUFFER_INITIALIZING",
+                "10 | {\"aborted\":false,\"tbState\":\"Close\"} | BUFFER_CLOSED",
+                "10 | {\"aborted\":false,\"tbState\":\"ClosedAndCleared\"} | BUFFER_CLOSED",
+                "10 | {\"aborted\":false,\"tbState\":\"FutureState\",\"firstLedgerId\":10} | UNKNOWN",
+                "10 | {\"aborted\":false} | BROKER_UNSUPPORTED",
+                "10 | {\"aborted\":true} | BROKER_UNSUPPORTED",
+                "10 | {\"aborted\":false,\"startPosition\":\"10:3\"} | BROKER_UNSUPPORTED"
+            })
+    void readsPartitionStatus(long ledgerId, String stats, TransactionState expected)
             throws Exception {
-        respond(200, aborted, uncommitted, "false");
-        assertThat(admin.getTransactionState(TOPIC, 10, 20)).isEqualTo(expected);
+        respond(200, stats);
+        assertThat(admin.getTransactionState(TXN_ID, TOPIC, ledgerId)).isEqualTo(expected);
     }
 
     @ParameterizedTest
-    @CsvSource({",false", "false,", "invalid,false", "false,'true,false'"})
-    void rejectsMissingOrInvalidStateHeaders(String aborted, String uncommitted) {
-        respond(200, aborted, uncommitted, "true");
-        assertThatThrownBy(() -> admin.getTransactionState(TOPIC, 10, 20))
-                .isInstanceOf(PulsarAdminException.class)
-                .hasMessageContaining("transaction response header");
+    @ValueSource(
+            strings = {
+                "{}",
+                "{\"tbState\":\"Ready\",\"firstLedgerId\":10}",
+                "{\"aborted\":\"false\",\"tbState\":\"Ready\",\"firstLedgerId\":10}",
+                "{\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":-1}",
+                "{\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":\"bad\"}",
+                "{\"aborted\":false,\"tbState\":\"Ready\",\"firstLedgerId\":10,\"startPosition\":false}",
+                "{\"aborted\":true,\"tbState\":\"Ready\",\"firstLedgerId\":10,\"startPosition\":\"10:3\"}",
+                "invalid JSON"
+            })
+    void rejectsMalformedStats(String stats) {
+        respond(200, stats);
+        assertThatThrownBy(() -> admin.getTransactionState(TXN_ID, TOPIC, 10))
+                .isInstanceOf(PulsarAdminException.class);
     }
 
     @Test
-    void rejectsOldTopicOwnerHeadersDuringARollingUpgrade() throws Exception {
-        respondWithVersion("4.0.14");
-        respond(200, "false", "true", null);
-        assertThat(admin.supportsTransactionState()).isTrue();
-        assertThatThrownBy(() -> admin.getTransactionState(TOPIC, 10, 20))
-                .isInstanceOf(PulsarAdminException.class)
-                .hasMessageContaining(TXN_CONSUMABLE);
+    void rejectsNegativeLedgerId() {
+        assertThatThrownBy(() -> admin.getTransactionState(TXN_ID, TOPIC, -1))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    void rejectsErrorResponsesEvenWithValidHeaders() {
-        respond(404, "false", "false", "true");
-        assertThatThrownBy(() -> admin.getTransactionState(TOPIC, 10, 20))
+    void propagatesHttpErrors() {
+        respond(404, "{\"reason\":\"Topic not found\"}");
+        assertThatThrownBy(() -> admin.getTransactionState(TXN_ID, TOPIC, 10))
                 .isInstanceOf(PulsarAdminException.NotFoundException.class);
     }
 
-    private void respond(int status, String aborted, String uncommitted, String consumable) {
+    private void respond(int status, String stats) {
         server.createContext(
-                "/admin/v2/persistent/tenant/ns/topic-partition-1/ledger/10/entry/20",
+                "/admin/v3/transactions/transactionInBufferStats/tenant/ns/topic-partition-1/123/456",
                 exchange -> {
                     try {
                         if (!"Bearer test-token"
@@ -166,20 +146,10 @@ class PulsarTransactionAdminTest {
                             exchange.sendResponseHeaders(401, -1);
                             return;
                         }
-                        Headers headers = exchange.getResponseHeaders();
-                        if (aborted != null) {
-                            headers.set(TXN_ABORTED, aborted);
-                        }
-                        if (uncommitted != null) {
-                            headers.set(TXN_UNCOMMITTED, uncommitted);
-                        }
-                        if (consumable != null) {
-                            headers.set(TXN_CONSUMABLE, consumable);
-                        }
-                        headers.set(
-                                "X-Pulsar-PROPERTY",
-                                "{\"X-Pulsar-txn-aborted\":\"true\",\"X-Pulsar-txn-uncommitted\":\"false\"}");
-                        exchange.sendResponseHeaders(status, -1);
+                        byte[] body = stats.getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", "application/json");
+                        exchange.sendResponseHeaders(status, body.length);
+                        exchange.getResponseBody().write(body);
                     } finally {
                         exchange.close();
                     }

@@ -44,6 +44,7 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.Map;
 
 import static org.apache.flink.connector.pulsar.common.config.PulsarClientFactory.createClient;
@@ -80,9 +81,6 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
         }
 
         TransactionCoordinatorClient client = transactionCoordinatorClient();
-        // A rolling upgrade can change the reported broker version between commit batches.
-        Boolean supportsTransactionState = null;
-        PulsarAdminException versionFailure = null;
         for (CommitRequest<PulsarCommittable> request : requests) {
             PulsarCommittable committable = request.getCommittable();
             if (committable.getVersion() == 1) {
@@ -114,32 +112,14 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
                     commitFailure = e;
                 }
             }
-            if (supportsTransactionState == null && versionFailure == null) {
-                try {
-                    supportsTransactionState = transactionAdmin().supportsTransactionState();
-                } catch (PulsarAdminException e) {
-                    versionFailure = e;
-                    LOG.warn(
-                            "Failed to determine the Pulsar broker version for this commit batch.",
-                            e);
-                }
-            }
-            if (versionFailure != null) {
-                retryOrFailQuery(request, "Unable to determine the broker version", versionFailure);
-            } else if (Boolean.TRUE.equals(supportsTransactionState)) {
-                commitCurrentTransaction(request, client, commitFailure);
-            } else if (commitFailure != null) {
-                handleLegacyError(request, committable.getTxnID(), committable, commitFailure);
-            } else {
-                commitLegacyTransaction(request, client);
-            }
+            commitCurrentTransaction(request, client, commitFailure);
         }
     }
 
     private void commitEmptyTransaction(
             CommitRequest<PulsarCommittable> request, TransactionCoordinatorClient client) {
         TxnID txnID = request.getCommittable().getTxnID();
-        // A transaction without output has no observable message state. Its outcome is irrelevant
+        // A transaction without output has no known message ledger. Its outcome is irrelevant
         // to the result, so a failure here must not make checkpoint recovery fail.
         try {
             client.commit(txnID);
@@ -152,10 +132,13 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
     private void commitCurrentTransaction(
             CommitRequest<PulsarCommittable> request,
             TransactionCoordinatorClient client,
-            TransactionCoordinatorClientException commitFailure) {
+            TransactionCoordinatorClientException commitFailure)
+            throws PulsarClientException {
         PulsarCommittable committable = request.getCommittable();
         TxnID txnID = committable.getTxnID();
         Map<String, MessageIdPojo> latestMessages = committable.getLatestPublishedMessages();
+        PulsarTransactionAdmin admin = transactionAdmin();
+        EnumSet<TransactionState> states = EnumSet.noneOf(TransactionState.class);
         PulsarAdminException lastQueryFailure = null;
         for (Map.Entry<String, MessageIdPojo> entry : latestMessages.entrySet()) {
             String topic = entry.getKey();
@@ -166,26 +149,32 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
                             ? topic
                             : topicName.getPartition(messageId.getPartitionIndex()).toString();
 
-            final TransactionState state;
             try {
-                state =
-                        pulsarAdmin.getTransactionState(
-                                messageTopic, messageId.getLedgerId(), messageId.getEntryId());
+                TransactionState state =
+                        admin.getTransactionState(txnID, messageTopic, messageId.getLedgerId());
+                if (state == TransactionState.ABORTED) {
+                    throw new FlinkRuntimeException(
+                            "Transaction " + txnID + " was aborted on " + messageTopic);
+                }
+                states.add(state);
             } catch (PulsarAdminException e) {
                 lastQueryFailure = e;
-                LOG.warn("Failed to query message {} on topic {}.", messageId, messageTopic, e);
-                continue;
+                LOG.warn("Failed to query transaction {} on topic {}.", txnID, messageTopic, e);
             }
+        }
 
-            if (state == TransactionState.ABORTED) {
-                String message =
-                        String.format(
-                                "Transaction %s was aborted; messages: %s", txnID, latestMessages);
-                LOG.warn(message);
-                throw new FlinkRuntimeException(message);
-            }
+        // A buffer reports only its own partition. A coordinator decision may still be
+        // propagating, and different owners may run different versions during an upgrade.
+        if (lastQueryFailure != null || states.size() != 1) {
+            retryOrFailQuery(request, states, lastQueryFailure);
+            return;
+        }
 
-            if (state == TransactionState.UNCOMMITTED) {
+        switch (states.iterator().next()) {
+            case COMMITTED:
+                request.signalAlreadyCommitted();
+                return;
+            case ONGOING:
                 if (commitFailure != null) {
                     // The initial commit already failed and retries are disabled.
                     handleCurrentTransactionError(request, txnID, commitFailure);
@@ -197,28 +186,32 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
                     handleCurrentTransactionError(request, txnID, e);
                 }
                 return;
-            }
-
-            request.signalAlreadyCommitted();
-            return;
+            case BROKER_UNSUPPORTED:
+                if (commitFailure != null) {
+                    handleLegacyError(request, txnID, committable, commitFailure);
+                } else {
+                    commitLegacyTransaction(request, client);
+                }
+                return;
+            default:
+                retryOrFailQuery(request, states, null);
         }
-
-        retryOrFailQuery(request, "Unable to query messages", lastQueryFailure);
     }
 
     private void retryOrFailQuery(
-            CommitRequest<PulsarCommittable> request, String message, PulsarAdminException cause) {
-        int maxRecommitTimes = sinkConfiguration.getMaxRecommitTimes();
-        if (request.getNumberOfRetries() < maxRecommitTimes) {
+            CommitRequest<PulsarCommittable> request,
+            EnumSet<TransactionState> states,
+            PulsarAdminException cause) {
+        if (request.getNumberOfRetries() < sinkConfiguration.getMaxRecommitTimes()) {
             request.retryLater();
         } else {
             PulsarCommittable committable = request.getCommittable();
             throw new FlinkRuntimeException(
                     String.format(
-                            "%s for transaction %s after %d retries: %s",
-                            message,
+                            "Unable to verify transaction %s after %d retries. Partition states: %s, messages: %s",
                             committable.getTxnID(),
-                            maxRecommitTimes,
+                            request.getNumberOfRetries(),
+                            states,
                             committable.getLatestPublishedMessages()),
                     cause);
         }
@@ -227,13 +220,14 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
     private void handleCurrentTransactionError(
             CommitRequest<PulsarCommittable> request, TxnID txnID, Exception e) {
         // InvalidTxnStatusException and TransactionNotFoundException can follow either commit
-        // completion or an abort. Retry from the message-state lookup instead of assuming success.
+        // completion or an abort. Retry from the transaction buffer lookup instead of assuming
+        // success.
         if (e instanceof TransactionCoordinatorClientException
                 && !(e instanceof CoordinatorNotFoundException)
                 && !(e instanceof MetaStoreHandlerNotExistsException)
                 && request.getNumberOfRetries() < sinkConfiguration.getMaxRecommitTimes()) {
             LOG.warn(
-                    "Failed to commit transaction {}; rechecking message state on retry.",
+                    "Failed to commit transaction {}; rechecking transaction state on retry.",
                     txnID,
                     e);
             request.retryLater();

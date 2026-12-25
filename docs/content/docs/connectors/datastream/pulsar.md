@@ -720,12 +720,18 @@ using `setAdminUrl(String)` for transaction-state verification. It is optional f
 
 On the first attempt, the sink commits the transaction directly through the transaction coordinator,
 including after checkpoint recovery. If the commit succeeds, it makes no Admin HTTP request.
-If the outcome is uncertain and the checkpoint contains message IDs, the sink checks the broker
-version on the next retry. With `pulsar.sink.maxRecommitTimes` set to zero, it checks immediately.
-On Pulsar 4.0.14 and later 4.0.x releases, and on Pulsar 4.2.5 and later releases, the sink uses
-the message to verify the transaction state. It skips an already committed transaction, fails the
-task for a confirmed abort, and only resends the commit for an uncommitted transaction when a retry
-is available. Earlier brokers, including 4.1.x, use the original coordinator retry behavior.
+If the outcome is uncertain and the checkpoint contains message IDs, the sink queries
+`transactionInBufferStats` for each affected partition on the next retry. With
+`pulsar.sink.maxRecommitTimes` set to zero, it checks immediately. With Pulsar's default authorization
+provider, the sink's existing `produce` permission on the target topic is sufficient for this lookup.
+
+On brokers with [Pulsar #27840](https://github.com/apache/pulsar/pull/27840), the sink checks the
+transaction buffer state and the oldest retained ledger against the checkpointed message ID.
+It skips a confirmed commit, fails the task on a confirmed abort, and retries the commit only when
+the transaction is still ongoing. If all partitions return the older stats format, the sink uses
+the original coordinator retry behavior. If the results disagree or cannot be verified, the sink
+retries the lookup and fails the task when retries are exhausted. Configure retention on the target
+topics to cover the time it may take to restore a checkpoint and verify the transaction.
 
 It is recommended to set the producer name in Pulsar Source by `setProducerName(String)`.
 This sets a unique name for the Flink connector in the Pulsar statistic dashboard.
@@ -1005,11 +1011,9 @@ Pulsar sink follow the Sink API defined in
 
 #### Stateless SinkWriter
 
-In `EXACTLY_ONCE` mode, the Pulsar sink does not store transaction information in a checkpoint.
-That means that new transactions will be created after a restart.
-Therefore, any message in previous pending transactions is either aborted or timed out
-(They are never visible to the downstream Pulsar consumer).
-The Pulsar team is working to optimize the needed resources by unfinished pending transactions.
+In `EXACTLY_ONCE` mode, the writer starts a new transaction after a restart. Flink checkpoints
+pending committables separately, including the transaction ID and the latest successfully written
+message ID for each affected partition. The committer uses these IDs to verify uncertain commits.
 
 #### Pulsar Schema Evolution
 

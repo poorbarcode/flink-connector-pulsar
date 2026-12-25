@@ -621,11 +621,15 @@ stream.sink_to(pulsar_sink)
 用于校验事务状态。对于 `NONE` 和 `AT_LEAST_ONCE`，该配置为可选项。
 
 首次尝试时，Sink 直接向事务协调器提交事务，从 checkpoint 恢复后也遵循这一规则。提交成功时无需访问
-Admin HTTP 接口。如果提交结果不确定，且 checkpoint 中保存了消息 ID，Sink 会在下一次重试时查询
-broker 版本。如果 `pulsar.sink.maxRecommitTimes` 为零，则立即查询。对于 4.0.x 系列中的 4.0.14
-及以上版本，以及 4.2.5 及更高版本，Sink 会根据消息校验事务状态。已提交的事务会跳过，已中止的事务
-会使任务失败。只有在允许重试且事务尚未提交时，Sink 才会再次发送提交请求。
-其他旧版本（包括 4.1.x）沿用事务协调器原有的重试逻辑。
+Admin HTTP 接口。如果提交结果不确定，且 checkpoint 中保存了消息 ID，Sink 会在下一次重试时
+通过 `transactionInBufferStats` 查询每个涉及的分区。如果 `pulsar.sink.maxRecommitTimes` 为零，
+则立即查询。使用 Pulsar 默认授权实现时，Sink 在目标主题上已有的写入权限（`produce`）即可满足查询要求。
+
+对于包含 [Pulsar #27840](https://github.com/apache/pulsar/pull/27840) 的 broker，Sink 会检查事务缓冲区状态，
+并将 checkpoint 中消息的 ledger ID 与分区保留的最早 ledger ID 进行比较。已确认提交的事务会跳过，
+已确认中止的事务会使任务失败，只有仍在进行的事务才会重试提交。如果所有分区均返回旧版统计信息，
+Sink 会沿用事务协调器原有的重试逻辑。如果各分区结果不一致或无法确认事务状态，Sink 会重试查询，
+重试次数用尽后任务失败。请为目标主题设置足够长的数据保留时间，以覆盖从 checkpoint 恢复并核验事务所需的时间。
 
 在创建 `PulsarSink` 时，建议使用 `setProducerName(String)` 来指定 `PulsarSink` 内部使用的 Pulsar 生产者名称。这样方便在数据监控页面找到对应的生产者监控指标。
 
@@ -848,7 +852,9 @@ Pulsar Sink 遵循 [FLIP-191](https://cwiki.apache.org/confluence/display/FLINK/
 
 #### 无状态的 SinkWriter
 
-在 `EXACTLY_ONCE` 一致性下，Pulsar Sink 不会将事务相关的信息存放于检查点快照中。这意味着当 Flink 应用重启时，Pulsar Sink 会创建新的事务实例。上一次运行过程中任何未提交事务中的消息会因为超时中止而无法被下游的消费者所消费。这样的设计保证了 SinkWriter 是无状态的。
+在 `EXACTLY_ONCE` 模式下，写入器（SinkWriter）重启后会创建新事务。Flink 会将待提交的事务单独保存在
+检查点中，包括事务 ID 和每个涉及的分区上最后一条成功写入的消息 ID。提交器（Committer）使用这些 ID
+核验结果不确定的事务。
 
 #### Pulsar Schema Evolution
 
