@@ -152,6 +152,12 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             try {
                 TransactionState state =
                         admin.getTransactionState(txnID, messageTopic, messageId.getLedgerId());
+                // The coordinator records an irreversible commit decision before sending
+                // commit markers to partitions. Pulsar finishes propagating that decision.
+                if (state == TransactionState.COMMITTED) {
+                    request.signalAlreadyCommitted();
+                    return;
+                }
                 if (state == TransactionState.ABORTED) {
                     throw new FlinkRuntimeException(
                             "Transaction " + txnID + " was aborted on " + messageTopic);
@@ -163,38 +169,28 @@ public class PulsarCommitter implements Committer<PulsarCommittable>, Closeable 
             }
         }
 
-        // A buffer reports only its own partition. A coordinator decision may still be
-        // propagating, and different owners may run different versions during an upgrade.
-        if (lastQueryFailure != null || states.size() != 1) {
+        // An ongoing partition may still be waiting for a decision already applied elsewhere.
+        if (states.contains(TransactionState.ONGOING)) {
+            if (commitFailure != null) {
+                // The initial commit already failed and retries are disabled.
+                handleCurrentTransactionError(request, txnID, commitFailure);
+                return;
+            }
+            try {
+                client.commit(txnID);
+            } catch (Exception e) {
+                handleCurrentTransactionError(request, txnID, e);
+            }
+        } else if (lastQueryFailure == null
+                && states.size() == 1
+                && states.contains(TransactionState.BROKER_UNSUPPORTED)) {
+            if (commitFailure != null) {
+                handleLegacyError(request, txnID, committable, commitFailure);
+            } else {
+                commitLegacyTransaction(request, client);
+            }
+        } else {
             retryOrFailQuery(request, states, lastQueryFailure);
-            return;
-        }
-
-        switch (states.iterator().next()) {
-            case COMMITTED:
-                request.signalAlreadyCommitted();
-                return;
-            case ONGOING:
-                if (commitFailure != null) {
-                    // The initial commit already failed and retries are disabled.
-                    handleCurrentTransactionError(request, txnID, commitFailure);
-                    return;
-                }
-                try {
-                    client.commit(txnID);
-                } catch (Exception e) {
-                    handleCurrentTransactionError(request, txnID, e);
-                }
-                return;
-            case BROKER_UNSUPPORTED:
-                if (commitFailure != null) {
-                    handleLegacyError(request, txnID, committable, commitFailure);
-                } else {
-                    commitLegacyTransaction(request, client);
-                }
-                return;
-            default:
-                retryOrFailQuery(request, states, null);
         }
     }
 

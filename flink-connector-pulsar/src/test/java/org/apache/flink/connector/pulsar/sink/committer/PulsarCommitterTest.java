@@ -235,35 +235,102 @@ class PulsarCommitterTest {
         verifyNoInteractions(coordinatorClient);
     }
 
-    @ParameterizedTest
-    @EnumSource(
-            value = TransactionState.class,
-            names = {"ONGOING", "BUFFER_INITIALIZING", "BROKER_UNSUPPORTED"})
-    void waitsForConsistentResultsAcrossPhysicalPartitions(TransactionState otherState)
-            throws Exception {
-        PulsarCommitter committer = committer(2);
+    @Test
+    void stopsAtFirstCommittedPartition() throws Exception {
+        PulsarCommitter committer = committer(1);
         CommitRequest<PulsarCommittable> request = partitionedRequest();
         when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-0", 10L))
                 .thenReturn(COMMITTED);
         when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-1", 11L))
-                .thenReturn(otherState, COMMITTED);
+                .thenReturn(ONGOING);
 
         committer.commit(Collections.singletonList(request));
-        verify(request).retryLater();
-        verify(request, never()).signalAlreadyCommitted();
 
-        when(request.getNumberOfRetries()).thenReturn(2);
-        committer.commit(Collections.singletonList(request));
+        verify(pulsarAdmin, never()).getTransactionState(TXN_ID, TOPIC + "-partition-1", 11L);
         verify(request).signalAlreadyCommitted();
+        verify(request, never()).retryLater();
+        verifyNoInteractions(coordinatorClient);
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = TransactionState.class,
+            mode = EnumSource.Mode.EXCLUDE,
+            names = {"COMMITTED", "ABORTED"})
+    void acceptsCommitAfterInconclusiveOrOngoingResult(TransactionState firstState)
+            throws Exception {
+        PulsarCommitter committer = committer(1);
+        CommitRequest<PulsarCommittable> request = partitionedRequest();
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-0", 10L))
+                .thenReturn(firstState);
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-1", 11L))
+                .thenReturn(COMMITTED);
+
+        committer.commit(Collections.singletonList(request));
+
+        verify(request).signalAlreadyCommitted();
+        verify(request, never()).retryLater();
         verifyNoInteractions(coordinatorClient);
     }
 
     @Test
-    void retriesWhenOnePartitionCannotBeQueried() throws Exception {
+    void acceptsCommitAfterAnotherPartitionLookupFails() throws Exception {
+        PulsarCommitter committer = committer(1);
+        CommitRequest<PulsarCommittable> request = partitionedRequest();
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-0", 10L))
+                .thenThrow(new PulsarAdminException("unavailable"));
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-1", 11L))
+                .thenReturn(COMMITTED);
+
+        committer.commit(Collections.singletonList(request));
+
+        verify(request).signalAlreadyCommitted();
+        verify(request, never()).retryLater();
+        verifyNoInteractions(coordinatorClient);
+    }
+
+    @Test
+    void verifiesLaterCommittedPartitionWhenRetriesAreDisabled() throws Exception {
+        PulsarCommitter committer = committer(0);
+        CommitRequest<PulsarCommittable> request = partitionedRequest();
+        when(request.getNumberOfRetries()).thenReturn(0);
+        doThrow(new TransactionNotFoundException("transaction already committed"))
+                .when(coordinatorClient)
+                .commit(TXN_ID);
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-0", 10L))
+                .thenReturn(ONGOING);
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-1", 11L))
+                .thenReturn(COMMITTED);
+
+        committer.commit(Collections.singletonList(request));
+
+        verify(coordinatorClient).commit(TXN_ID);
+        verify(request).signalAlreadyCommitted();
+        verify(request, never()).retryLater();
+    }
+
+    @Test
+    void recommitsWhenOngoingIsTheOnlyKnownState() throws Exception {
+        PulsarCommitter committer = committer(1);
+        CommitRequest<PulsarCommittable> request = partitionedRequest();
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-0", 10L))
+                .thenReturn(ONGOING);
+        when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-1", 11L))
+                .thenReturn(TransactionState.EXPIRED_OR_TRUNCATED);
+
+        committer.commit(Collections.singletonList(request));
+
+        verify(coordinatorClient).commit(TXN_ID);
+        verify(request, never()).signalAlreadyCommitted();
+        verify(request, never()).retryLater();
+    }
+
+    @Test
+    void avoidsLegacyFallbackWhenOnePartitionLookupFails() throws Exception {
         PulsarCommitter committer = committer(2);
         CommitRequest<PulsarCommittable> request = partitionedRequest();
         when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-0", 10L))
-                .thenReturn(COMMITTED);
+                .thenReturn(BROKER_UNSUPPORTED);
         when(pulsarAdmin.getTransactionState(TXN_ID, TOPIC + "-partition-1", 11L))
                 .thenThrow(new PulsarAdminException("unavailable"));
 

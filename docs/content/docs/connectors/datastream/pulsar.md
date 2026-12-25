@@ -721,17 +721,21 @@ using `setAdminUrl(String)` for transaction-state verification. It is optional f
 On the first attempt, the sink commits the transaction directly through the transaction coordinator,
 including after checkpoint recovery. If the commit succeeds, it makes no Admin HTTP request.
 If the outcome is uncertain and the checkpoint contains message IDs, the sink queries
-`transactionInBufferStats` for each affected partition on the next retry. With
+`transactionInBufferStats` one partition at a time on the next retry. With
 `pulsar.sink.maxRecommitTimes` set to zero, it checks immediately. With Pulsar's default authorization
 provider, the sink's existing `produce` permission on the target topic is sufficient for this lookup.
 
 On brokers with [Pulsar #27840](https://github.com/apache/pulsar/pull/27840), the sink checks the
 transaction buffer state and the oldest retained ledger against the checkpointed message ID.
-It skips a confirmed commit, fails the task on a confirmed abort, and retries the commit only when
-the transaction is still ongoing. If all partitions return the older stats format, the sink uses
-the original coordinator retry behavior. If the results disagree or cannot be verified, the sink
-retries the lookup and fails the task when retries are exhausted. Configure retention on the target
-topics to cover the time it may take to restore a checkpoint and verify the transaction.
+The sink stops checking as soon as one partition confirms a commit or an abort. A confirmed commit
+is sufficient because Pulsar has already recorded the commit decision and will finish applying it
+to the remaining partitions. A confirmed abort fails the task.
+
+If no partition confirms the outcome and at least one reports an ongoing transaction, the sink
+retries the commit when a retry is available. If all partitions return the older stats format, the
+sink uses the original coordinator retry behavior. Otherwise, it retries the lookup and fails the
+task when retries are exhausted. Configure retention on the target topics to cover the time it may
+take to restore a checkpoint and verify the transaction.
 
 It is recommended to set the producer name in Pulsar Source by `setProducerName(String)`.
 This sets a unique name for the Flink connector in the Pulsar statistic dashboard.
